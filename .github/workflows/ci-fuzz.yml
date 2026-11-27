@@ -1,0 +1,136 @@
+name: ci-fuzz
+
+# Boots build/disk.img in QEMU on each runner and stress-tests it; one instance per shard.
+# Source URL/branch come from repository secrets so they never appear in public logs.
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutes per shard"
+        type: number
+        default: 180
+      threads:
+        description: "Threads per shard"
+        type: number
+        default: 6
+      mode:
+        description: "chaos | all"
+        type: choice
+        options: [chaos, all]
+        default: chaos
+      runner:
+        description: "Runner label"
+        type: string
+        default: ubuntu-24.04
+  schedule:
+    - cron: "17 3 * * 6"
+
+concurrency:
+  group: ci-fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  stress:
+    name: shard ${{ matrix.shard }}
+    runs-on: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 nasm python3 curl >/dev/null 2>&1
+
+      - name: Fetch source
+        env:
+          SRC_URL: ${{ secrets.SRC_URL }}
+          SRC_BRANCH: ${{ secrets.SRC_BRANCH }}
+        run: git clone --depth 1 --branch "$SRC_BRANCH" "$SRC_URL" src
+
+      - name: Build
+        working-directory: src
+        run: make -s B=build
+
+      - name: Stress
+        working-directory: src
+        run: |
+          python3 "$GITHUB_WORKSPACE/ci/fuzz/harness.py" \
+            --build build \
+            --mode "${{ github.event.inputs.mode || 'chaos' }}" \
+            --minutes "${{ github.event.inputs.minutes || 180 }}" \
+            --threads "${{ github.event.inputs.threads || 6 }}" \
+            --seed "${{ matrix.shard }}" \
+            --artifacts "$GITHUB_WORKSPACE/artifacts/shard-${{ matrix.shard }}"
+
+      - name: Summary
+        if: always()
+        run: |
+          f="artifacts/shard-${{ matrix.shard }}/result.json"
+          if [ -f "$f" ]; then { echo '```json'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: artifacts/shard-${{ matrix.shard }}/
+          if-no-files-found: warn
+          retention-days: 30
+
+  sweep:
+    name: sweep
+    runs-on: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 nasm python3 curl >/dev/null 2>&1
+
+      - name: Fetch source
+        env:
+          SRC_URL: ${{ secrets.SRC_URL }}
+          SRC_BRANCH: ${{ secrets.SRC_BRANCH }}
+        run: git clone --depth 1 --branch "$SRC_BRANCH" "$SRC_URL" src
+
+      - name: Build
+        working-directory: src
+        run: make -s B=build
+
+      - name: Stress (deterministic corpus, then chaos)
+        working-directory: src
+        run: |
+          python3 "$GITHUB_WORKSPACE/ci/fuzz/harness.py" --build build --mode bounds \
+            --minutes 30 --threads 4 --seed 424242 --artifacts "$GITHUB_WORKSPACE/artifacts/a"
+          python3 "$GITHUB_WORKSPACE/ci/fuzz/harness.py" --build build --mode chaos \
+            --minutes 25 --threads 4 --seed 424243 --artifacts "$GITHUB_WORKSPACE/artifacts/b"
+
+      - name: Summary
+        if: always()
+        run: |
+          for f in artifacts/a/result.json artifacts/b/result.json; do
+            if [ -f "$f" ]; then { echo "### $f"; echo '```json'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
