@@ -89,6 +89,54 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  tlsfuzz:
+    name: grammar suite
+    runs-on: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 nasm python3 python3-pip curl git iproute2 >/dev/null 2>&1
+
+      - name: Fetch source
+        env:
+          SRC_URL: ${{ secrets.SRC_URL }}
+          SRC_BRANCH: ${{ secrets.SRC_BRANCH }}
+        run: git clone --depth 1 --branch "$SRC_BRANCH" "$SRC_URL" src
+
+      - name: Build
+        working-directory: src
+        run: make -s B=build
+
+      - name: Fetch external test suite
+        working-directory: src
+        run: bash tools/outside.sh fetch
+
+      - name: Structured conversation suite (3 rounds)
+        working-directory: src
+        run: |
+          set -o pipefail
+          for round in 1 2 3; do
+            echo "::group::round $round"
+            if ! sudo -E env "PATH=$PATH" unshare -Urn tools/tlsfuzz.sh 2>&1 | tee "/tmp/tlsfuzz-$round.log" | tail -40; then
+              echo "::error::structured suite failed in round $round"
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlsfuzz-logs
+          path: /tmp/tlsfuzz-*.log
+          if-no-files-found: warn
+          retention-days: 30
+
   sweep:
     name: sweep
     runs-on: ${{ github.event.inputs.runner || 'ubuntu-24.04' }}
