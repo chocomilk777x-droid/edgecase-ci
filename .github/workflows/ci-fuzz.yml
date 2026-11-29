@@ -121,7 +121,8 @@ jobs:
           set -o pipefail
           for round in 1 2 3; do
             echo "::group::round $round"
-            if ! sudo -E env "PATH=$PATH" unshare -Urn tools/tlsfuzz.sh 2>&1 | tee "/tmp/tlsfuzz-$round.log" | tail -40; then
+            chmod -R go+rX build cert 2>/dev/null || true
+            if ! sudo -E env "PATH=$PATH" unshare -n ./tools/tlsfuzz.sh 2>&1 | tee "/tmp/tlsfuzz-$round.log" | tail -40; then
               echo "::error::structured suite failed in round $round"
               exit 1
             fi
